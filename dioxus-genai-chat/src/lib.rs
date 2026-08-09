@@ -7,6 +7,9 @@
 //! - chained, collapsible reasoning timelines ([`Reasoning`]),
 //! - inline message controls — buttons, selectors, toggles ([`InlineControl`]),
 //!   surfaced through [`ChatSurface`]'s `on_action` handler,
+//! - per-message action buttons — copy, delete, custom ([`MessageAction`]) —
+//!   revealed on hover, surfaced through [`ChatSurface`]'s
+//!   `on_message_action` handler; copy is handled by the library,
 //! - spinning status indicators, tool calls, progress, and errors.
 //!
 //! The composer is **controlled**: bind [`ChatSurfaceProps::input`] and handle
@@ -28,7 +31,9 @@
 use dioxus::prelude::*;
 use dioxus_bulma::prelude::*;
 #[cfg(feature = "genai")]
-use genai::chat::{ChatMessage as GenAiChatMessage, ChatRequest, ChatRole as GenAiChatRole, ToolResponse};
+use genai::chat::{
+    ChatMessage as GenAiChatMessage, ChatRequest, ChatRole as GenAiChatRole, ToolResponse,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -193,7 +198,11 @@ pub struct ReasoningStep {
 
 impl ReasoningStep {
     pub fn new(title: impl Into<String>, status: StepStatus) -> Self {
-        Self { title: title.into(), detail: None, status }
+        Self {
+            title: title.into(),
+            detail: None,
+            status,
+        }
     }
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -232,7 +241,10 @@ pub struct SelectOption {
 
 impl SelectOption {
     pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { value: value.into(), label: label.into() }
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
     }
 }
 
@@ -285,6 +297,186 @@ pub struct ControlEvent {
     pub value: ControlValue,
 }
 
+/// The kind of a [`MessageAction`], for matching events without destructuring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageActionKind {
+    /// Copy the message content to the clipboard.
+    Copy,
+    /// Ask the host to delete the message.
+    Delete,
+    /// A caller-defined action (retry, pin, translate, …).
+    Custom,
+}
+
+/// A small action button attached to a message bubble (copy, delete, or a
+/// caller-defined action).
+///
+/// Actions render as a discreet ghost-icon row in the message caption,
+/// revealed on hover / keyboard focus (always visible on touch screens).
+///
+/// - [`MessageAction::Copy`] is handled by the library: it copies the
+///   message's content (see [`ChatMessagePayload::copy_text`]) to the
+///   clipboard and shows a brief "copied" confirmation. The event is still
+///   emitted so hosts can react.
+/// - [`MessageAction::Delete`] and [`MessageAction::Custom`] are surfaced via
+///   [`ChatSurface`]'s `on_message_action` handler; the host owns the data and
+///   removes/updates the message in response.
+///
+/// Attach actions per message with [`ChatMessage::with_actions`], or set
+/// `default_message_actions` on the surface to show the same actions on every
+/// message that doesn't declare its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MessageAction {
+    /// Copy the message content to the clipboard. Optional label/icon
+    /// overrides; defaults to a "⧉" icon and "Copy" tooltip.
+    Copy {
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    /// Ask the host to delete the message. Optional label/icon overrides;
+    /// defaults to a "🗑" icon and "Delete" tooltip, rendered in a danger tint.
+    Delete {
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    /// A caller-defined action. Fired through `on_message_action` with this
+    /// `id`.
+    Custom {
+        id: String,
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        style: ControlStyle,
+    },
+}
+
+impl MessageAction {
+    /// A copy button with default icon/tooltip.
+    pub fn copy() -> Self {
+        Self::Copy {
+            label: None,
+            icon: None,
+        }
+    }
+
+    /// A delete button with default icon/tooltip.
+    pub fn delete() -> Self {
+        Self::Delete {
+            label: None,
+            icon: None,
+        }
+    }
+
+    /// A custom action; `id` is carried verbatim in the emitted event.
+    pub fn custom(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Custom {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            style: ControlStyle::Neutral,
+        }
+    }
+
+    /// Override the tooltip label (Copy/Delete) — no-op for [`Self::Custom`],
+    /// which carries its label in the variant.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        match &mut self {
+            Self::Copy { label: l, .. } | Self::Delete { label: l, .. } => *l = Some(label.into()),
+            Self::Custom { .. } => {}
+        }
+        self
+    }
+
+    /// Override the icon glyph (Copy/Delete). Custom actions default to their
+    /// label's first character when no icon is set.
+    pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
+        match &mut self {
+            Self::Copy { icon: i, .. } | Self::Delete { icon: i, .. } => *i = Some(icon.into()),
+            Self::Custom { icon: i, .. } => *i = Some(icon.into()),
+        }
+        self
+    }
+
+    /// Set the emphasis for a [`Self::Custom`] action (Primary/Danger tint the
+    /// hover state). Copy/Delete always render as subtle ghost buttons.
+    pub fn with_style(mut self, style: ControlStyle) -> Self {
+        if let Self::Custom { style: s, .. } = &mut self {
+            *s = style;
+        }
+        self
+    }
+
+    /// The stable id of this action: `"copy"`, `"delete"`, or the custom id.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Copy { .. } => "copy",
+            Self::Delete { .. } => "delete",
+            Self::Custom { id, .. } => id,
+        }
+    }
+
+    /// The kind of this action, for matching events.
+    pub fn kind(&self) -> MessageActionKind {
+        match self {
+            Self::Copy { .. } => MessageActionKind::Copy,
+            Self::Delete { .. } => MessageActionKind::Delete,
+            Self::Custom { .. } => MessageActionKind::Custom,
+        }
+    }
+
+    /// The tooltip/label text. Copy/Delete fall back to their defaults.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Copy { label, .. } => label.as_deref().unwrap_or("Copy"),
+            Self::Delete { label, .. } => label.as_deref().unwrap_or("Delete"),
+            Self::Custom { label, .. } => label,
+        }
+    }
+
+    /// The icon glyph. Copy/Delete fall back to their defaults; Custom falls
+    /// back to the first character of its label.
+    pub fn icon(&self) -> String {
+        match self {
+            Self::Copy { icon, .. } => icon.clone().unwrap_or_else(|| "⧉".to_string()),
+            Self::Delete { icon, .. } => icon.clone().unwrap_or_else(|| "🗑".to_string()),
+            Self::Custom { label, icon, .. } => icon
+                .clone()
+                .or_else(|| label.chars().next().map(|c| c.to_string()))
+                .unwrap_or_else(|| "•".to_string()),
+        }
+    }
+
+    /// Emphasis for custom actions.
+    pub fn style(&self) -> ControlStyle {
+        match self {
+            Self::Custom { style, .. } => *style,
+            _ => ControlStyle::Ghost,
+        }
+    }
+}
+
+/// Emitted when the user clicks a per-message [`MessageAction`].
+///
+/// Handled for [`MessageActionKind::Copy`] by the library (clipboard + visual
+/// confirmation) and still emitted so hosts can react. For
+/// [`MessageActionKind::Delete`] and [`MessageActionKind::Custom`] the host
+/// owns the data: remove/update the message and pass the new transcript back
+/// (the surface is controlled).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageActionEvent {
+    /// The message's [`ChatMessage::id`], when one was set.
+    pub message_id: Option<String>,
+    /// The message's index in the transcript (stable within one render).
+    pub index: usize,
+    /// The action that was clicked.
+    pub action: MessageAction,
+}
+
 /// Whether a piece of attached context is a file or a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextKind {
@@ -309,11 +501,19 @@ pub struct ContextItem {
 
 impl ContextItem {
     pub fn file(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { id: id.into(), label: label.into(), kind: ContextKind::File }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: ContextKind::File,
+        }
     }
 
     pub fn directory(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { id: id.into(), label: label.into(), kind: ContextKind::Directory }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: ContextKind::Directory,
+        }
     }
 
     /// A file context item derived from a [`Document`] (id and name carried over).
@@ -356,15 +556,24 @@ pub struct DiffLine {
 
 impl DiffLine {
     pub fn added(content: impl Into<String>) -> Self {
-        Self { kind: DiffKind::Added, content: content.into() }
+        Self {
+            kind: DiffKind::Added,
+            content: content.into(),
+        }
     }
 
     pub fn removed(content: impl Into<String>) -> Self {
-        Self { kind: DiffKind::Removed, content: content.into() }
+        Self {
+            kind: DiffKind::Removed,
+            content: content.into(),
+        }
     }
 
     pub fn context(content: impl Into<String>) -> Self {
-        Self { kind: DiffKind::Context, content: content.into() }
+        Self {
+            kind: DiffKind::Context,
+            content: content.into(),
+        }
     }
 }
 
@@ -438,24 +647,40 @@ impl Document {
 
     /// An image document: the same `src` is used for the thumbnail and full view.
     pub fn image(id: impl Into<String>, name: impl Into<String>, src: impl Into<String>) -> Self {
-        Self { image: Some(src.into()), ..Self::bare(id, name, DocumentKind::Image) }
+        Self {
+            image: Some(src.into()),
+            ..Self::bare(id, name, DocumentKind::Image)
+        }
     }
 
     /// A text document: shown as an icon thumbnail that expands to the content.
-    pub fn text(id: impl Into<String>, name: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { text: Some(content.into()), ..Self::bare(id, name, DocumentKind::Text) }
+    pub fn text(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: Some(content.into()),
+            ..Self::bare(id, name, DocumentKind::Text)
+        }
     }
 
     /// A PDF document. `url` points at the file; set [`Document::image`]-style
     /// `image` too for a page preview where inline PDF rendering is unavailable.
     pub fn pdf(id: impl Into<String>, name: impl Into<String>, url: impl Into<String>) -> Self {
-        Self { url: Some(url.into()), ..Self::bare(id, name, DocumentKind::Pdf) }
+        Self {
+            url: Some(url.into()),
+            ..Self::bare(id, name, DocumentKind::Pdf)
+        }
     }
 
     /// A custom document rendered by a `render_document` handler. `data` is passed
     /// through for the handler to interpret.
     pub fn custom(id: impl Into<String>, name: impl Into<String>, data: Value) -> Self {
-        Self { data: Some(data), ..Self::bare(id, name, DocumentKind::Custom) }
+        Self {
+            data: Some(data),
+            ..Self::bare(id, name, DocumentKind::Custom)
+        }
     }
 
     /// Attach a page-preview image (e.g. for a PDF).
@@ -485,7 +710,10 @@ pub enum ChatMessagePayload {
     /// A chained, collapsible reasoning/thinking trace.
     Reasoning(Reasoning),
     ToolCall(ToolCall),
-    ToolResult { name: String, content: String },
+    ToolResult {
+        name: String,
+        content: String,
+    },
     Progress(ProgressState),
     /// A spinning status line with a custom label (e.g. "Running tests…").
     Status(String),
@@ -503,6 +731,97 @@ pub enum ChatMessagePayload {
 pub struct ChatMessage {
     pub role: ChatRole,
     pub payload: ChatMessagePayload,
+    /// Stable identity for this message, carried verbatim in
+    /// [`MessageActionEvent`]s so hosts can act on the right message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Action buttons shown on this bubble (copy, delete, custom). When empty,
+    /// the surface's `default_message_actions` apply instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<MessageAction>,
+}
+
+impl ChatMessage {
+    /// Attach action buttons (copy, delete, custom) to this message.
+    pub fn with_actions(mut self, actions: Vec<MessageAction>) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    /// Attach a stable id, carried in [`MessageActionEvent`]s.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// The copyable plain-text form of this message (see
+    /// [`ChatMessagePayload::copy_text`]).
+    pub fn copy_text(&self) -> String {
+        self.payload.copy_text()
+    }
+}
+
+impl ChatMessagePayload {
+    /// The plain-text form of this payload, used by the built-in copy action.
+    ///
+    /// Markdown returns its raw source (what you would paste into an editor),
+    /// reasoning returns the summary plus its steps, tool calls their
+    /// name + pretty-printed arguments, and tool results their name + content.
+    /// Ephemeral payloads (`Typing`) return an empty string — the copy button
+    /// is disabled for them.
+    pub fn copy_text(&self) -> String {
+        match self {
+            Self::Text(s) | Self::Markdown(s) | Self::Status(s) | Self::Error(s) => s.clone(),
+            Self::Reasoning(reasoning) => {
+                let mut out = reasoning.summary.clone();
+                for step in &reasoning.steps {
+                    out.push('\n');
+                    out.push_str(&step.title);
+                    if let Some(detail) = &step.detail {
+                        out.push_str(" — ");
+                        out.push_str(detail);
+                    }
+                }
+                out
+            }
+            Self::ToolCall(call) => {
+                let args = serde_json::to_string_pretty(&call.arguments)
+                    .unwrap_or_else(|_| call.arguments.to_string());
+                format!("{} {args}", call.name)
+            }
+            Self::ToolResult { name, content } => format!("{name}\n{content}"),
+            Self::Progress(progress) => progress.label.clone(),
+            Self::Controls(controls) => controls
+                .iter()
+                .map(|c| match c {
+                    InlineControl::Button { label, .. } => label.clone(),
+                    InlineControl::Select { label, .. } => label.clone().unwrap_or_default(),
+                    InlineControl::Toggle { label, .. } => label.clone(),
+                })
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Self::Diff(diff) => {
+                let mut out = diff.path.clone();
+                for line in &diff.lines {
+                    out.push('\n');
+                    out.push(match line.kind {
+                        DiffKind::Added => '+',
+                        DiffKind::Removed => '-',
+                        DiffKind::Context => ' ',
+                    });
+                    out.push_str(&line.content);
+                }
+                out
+            }
+            Self::Documents(docs) => docs
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Typing => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -512,7 +831,27 @@ pub struct ChatTranscript {
 
 impl ChatTranscript {
     pub fn push(&mut self, role: ChatRole, payload: ChatMessagePayload) {
-        self.messages.push(ChatMessage { role, payload });
+        self.messages.push(ChatMessage {
+            role,
+            payload,
+            id: None,
+            actions: Vec::new(),
+        });
+    }
+
+    /// Push a message with action buttons (copy, delete, custom) attached.
+    pub fn push_with_actions(
+        &mut self,
+        role: ChatRole,
+        payload: ChatMessagePayload,
+        actions: Vec<MessageAction>,
+    ) {
+        self.messages.push(ChatMessage {
+            role,
+            payload,
+            id: None,
+            actions,
+        });
     }
 
     #[cfg(feature = "genai")]
@@ -547,9 +886,10 @@ impl ChatTranscript {
                     });
                 }
                 (_, ChatMessagePayload::ToolResult { name, content }) => {
-                    messages.push(GenAiChatMessage::from(
-                        ToolResponse::new(name.clone(), content.clone()),
-                    ));
+                    messages.push(GenAiChatMessage::from(ToolResponse::new(
+                        name.clone(),
+                        content.clone(),
+                    )));
                 }
                 (_, ChatMessagePayload::ToolCall(call)) => {
                     messages.push(GenAiChatMessage::assistant(format!(
@@ -664,6 +1004,17 @@ pub struct ChatSurfaceProps {
     /// Fired when the user interacts with an inline [`InlineControl`].
     #[props(default)]
     pub on_action: EventHandler<ControlEvent>,
+    /// Action buttons shown on every message that does not declare its own
+    /// [`ChatMessage::actions`]. Set once for e.g. copy-on-every-message; a
+    /// message with its own `actions` overrides these entirely.
+    #[props(default)]
+    pub default_message_actions: Vec<MessageAction>,
+    /// Fired when the user clicks a per-message [`MessageAction`] (copy,
+    /// delete, or custom). Copy is handled by the library (clipboard +
+    /// confirmation) and still emitted so hosts can react; delete/custom
+    /// require the host to update the transcript.
+    #[props(default)]
+    pub on_message_action: EventHandler<MessageActionEvent>,
     /// Context (files/directories) currently attached to the next message.
     /// Owned by the caller; render-only here.
     #[props(default)]
@@ -693,6 +1044,17 @@ const CHAT_SURFACE_CSS: &str = r#"
 .gc-msg-assistant .gc-dot { background: var(--bulma-link, #485fc7); }
 .gc-msg-tool .gc-dot { background: var(--bulma-info, #3e8ed0); }
 .gc-role { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--bulma-text-weak, #7a7a7a); }
+.gc-actions { display: inline-flex; align-items: center; gap: 0.15rem; margin-left: auto; opacity: 0; transform: translateY(-2px); transition: opacity 0.15s ease, transform 0.15s ease; }
+.gc-msg:hover .gc-actions, .gc-msg:focus-within .gc-actions { opacity: 1; transform: none; }
+.gc-act { display: inline-flex; align-items: center; gap: 0.3rem; border: none; background: transparent; font-family: inherit; color: var(--bulma-text-weak, #7a7a7a); font-size: 0.78rem; line-height: 1; padding: 0.22rem 0.4rem; border-radius: 0.4rem; cursor: pointer; transition: background 0.12s ease, color 0.12s ease; }
+.gc-act:hover:not(:disabled), .gc-act:focus-visible { background: var(--bulma-scheme-main-bis, #f0f1f4); color: var(--bulma-text, #363636); }
+.gc-act:focus-visible { outline: 2px solid var(--bulma-link, #485fc7); outline-offset: 1px; }
+.gc-act:disabled { opacity: 0.35; cursor: default; }
+.gc-act-icon { font-size: 0.9rem; line-height: 1; }
+.gc-act-danger:hover:not(:disabled), .gc-act-danger:focus-visible { color: var(--bulma-danger, #f14668); background: rgba(241, 70, 104, 0.08); }
+.gc-act-primary:hover:not(:disabled), .gc-act-primary:focus-visible { color: var(--bulma-link, #485fc7); background: rgba(72, 95, 199, 0.08); }
+.gc-act-copy.gc-act-copied { color: var(--bulma-success, #48c78e); }
+@media (hover: none) { .gc-actions { opacity: 1; transform: none; } }
 .gc-body { padding-left: 0.9rem; border-left: 2px solid var(--bulma-border-weak, #ededed); margin-left: 0.24rem; }
 .gc-body > p { margin: 0; }
 .gc-muted { color: var(--bulma-text-weak, #7a7a7a); }
@@ -938,8 +1300,11 @@ fn ChatBody(props: ChatSurfaceProps) -> Element {
         for (idx, message) in props.transcript.messages.iter().enumerate() {
             ChatBubble {
                 key: "{idx}",
+                index: idx,
                 message: message.clone(),
                 on_action: props.on_action,
+                on_message_action: props.on_message_action,
+                default_message_actions: props.default_message_actions.clone(),
                 render_document: props.render_document,
                 on_document: props.on_document,
                 document_selectable: props.controls.allow_document_selection,
@@ -1074,8 +1439,14 @@ fn ChatBody(props: ChatSurfaceProps) -> Element {
 
 #[derive(Props, Clone, PartialEq)]
 struct ChatBubbleProps {
+    /// The message's index in the transcript, carried in action events.
+    index: usize,
     message: ChatMessage,
     on_action: EventHandler<ControlEvent>,
+    #[props(default)]
+    on_message_action: EventHandler<MessageActionEvent>,
+    #[props(default)]
+    default_message_actions: Vec<MessageAction>,
     #[props(default)]
     render_document: Option<Callback<Document, Element>>,
     #[props(default)]
@@ -1084,9 +1455,19 @@ struct ChatBubbleProps {
     document_selectable: bool,
 }
 
+/// A single message bubble: caption (role + hover-revealed action buttons)
+/// above the payload body.
 #[component]
 fn ChatBubble(props: ChatBubbleProps) -> Element {
     let role = &props.message.role;
+
+    // Per-message actions win; otherwise fall back to the surface defaults.
+    let actions: Vec<MessageAction> = if props.message.actions.is_empty() {
+        props.default_message_actions.clone()
+    } else {
+        props.message.actions.clone()
+    };
+    let copy_text = props.message.copy_text();
 
     rsx! {
         div {
@@ -1095,6 +1476,15 @@ fn ChatBubble(props: ChatBubbleProps) -> Element {
                 class: "gc-caption",
                 span { class: "gc-dot" }
                 span { class: "gc-role", "{role_label(role)}" }
+                if !actions.is_empty() {
+                    MessageActions {
+                        index: props.index,
+                        message_id: props.message.id.clone(),
+                        actions,
+                        copy_text,
+                        on_message_action: props.on_message_action,
+                    }
+                }
             }
             div {
                 class: "gc-body",
@@ -1160,6 +1550,123 @@ fn ChatBubble(props: ChatBubbleProps) -> Element {
                         ToolResultPanel { name: name.clone(), content: content.clone() }
                     },
                 }}
+            }
+        }
+    }
+}
+
+#[derive(Props, Clone, PartialEq)]
+struct MessageActionsProps {
+    index: usize,
+    message_id: Option<String>,
+    actions: Vec<MessageAction>,
+    /// The plain-text content to copy, empty disables the copy button.
+    copy_text: String,
+    on_message_action: EventHandler<MessageActionEvent>,
+}
+
+/// The hover-revealed ghost action row in a message caption.
+///
+/// Copy is handled here: it writes `copy_text` to the clipboard via
+/// `navigator.clipboard` (with a textarea fallback) and swaps the button to a
+/// checkmark for a moment, then emits the event like any other action.
+#[component]
+fn MessageActions(props: MessageActionsProps) -> Element {
+    let copy_text = props.copy_text.clone();
+    let can_copy = !copy_text.is_empty();
+
+    rsx! {
+        div {
+            class: "gc-actions",
+            for (n, action) in props.actions.iter().enumerate() {
+                {
+                    let action = action.clone();
+                    let id = format!("gc-act-{}-{n}-{}", props.index, action.id());
+                    let icon = action.icon();
+                    let label = action.label().to_string();
+                    let is_copy = action.kind() == MessageActionKind::Copy;
+                    let class = match action.kind() {
+                        MessageActionKind::Delete => "gc-act gc-act-danger",
+                        MessageActionKind::Copy => "gc-act gc-act-copy",
+                        MessageActionKind::Custom if action.style() == ControlStyle::Primary => {
+                            "gc-act gc-act-primary"
+                        }
+                        MessageActionKind::Custom if action.style() == ControlStyle::Danger => {
+                            "gc-act gc-act-danger"
+                        }
+                        _ => "gc-act",
+                    };
+                    let mut eval_js = String::new();
+                    if is_copy && can_copy {
+                        // One JS payload does the clipboard write and the
+                        // button feedback; JSON-encode the text so quotes and
+                        // newlines survive. `dioxus.send` is not needed — the
+                        // Rust event fires on click, like every other action.
+                        let text = serde_json::to_string(&copy_text).unwrap_or_default();
+                        eval_js = format!(
+                            r#"(function() {{
+                                var el = document.getElementById({id_js});
+                                if (!el) return;
+                                var done = function() {{
+                                    el.classList.add('gc-act-copied');
+                                    el.innerHTML = '✓';
+                                    var oldTitle = el.title;
+                                    el.title = 'Copied';
+                                    setTimeout(function() {{
+                                        el.classList.remove('gc-act-copied');
+                                        el.innerHTML = {icon_js};
+                                        el.title = oldTitle;
+                                    }}, 1500);
+                                }};
+                                var text = {text};
+                                if (navigator.clipboard && navigator.clipboard.writeText) {{
+                                    navigator.clipboard.writeText(text).then(done).catch(function() {{}});
+                                }} else {{
+                                    var ta = document.createElement('textarea');
+                                    ta.value = text;
+                                    ta.style.position = 'fixed';
+                                    ta.style.opacity = '0';
+                                    document.body.appendChild(ta);
+                                    ta.select();
+                                    try {{ document.execCommand('copy'); done(); }} catch (e) {{}}
+                                    document.body.removeChild(ta);
+                                }}
+                            }})();"#,
+                            id_js = serde_json::to_string(&id).unwrap_or_default(),
+                            icon_js = serde_json::to_string(&icon).unwrap_or_default(),
+                            text = text,
+                        );
+                    }
+                    rsx! {
+                        button {
+                            key: "{n}",
+                            id: "{id}",
+                            class: "{class}",
+                            r#type: "button",
+                            title: "{label}",
+                            aria_label: "{label}",
+                            disabled: is_copy && !can_copy,
+                            onclick: {
+                                let on_message_action = props.on_message_action;
+                                let message_id = props.message_id.clone();
+                                let index = props.index;
+                                let action = action.clone();
+                                let eval_js = eval_js.clone();
+                                move |_| {
+                                    if !eval_js.is_empty() {
+                                        let _ = document::eval(&eval_js);
+                                    }
+                                    on_message_action.call(MessageActionEvent {
+                                        message_id: message_id.clone(),
+                                        index,
+                                        action: action.clone(),
+                                    });
+                                }
+                            },
+                            span { class: "gc-act-icon", "{icon}" }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1269,8 +1776,16 @@ struct DiffViewProps {
 fn DiffView(props: DiffViewProps) -> Element {
     let diff = &props.diff;
     let animate = diff.animate;
-    let added = diff.lines.iter().filter(|l| l.kind == DiffKind::Added).count();
-    let removed = diff.lines.iter().filter(|l| l.kind == DiffKind::Removed).count();
+    let added = diff
+        .lines
+        .iter()
+        .filter(|l| l.kind == DiffKind::Added)
+        .count();
+    let removed = diff
+        .lines
+        .iter()
+        .filter(|l| l.kind == DiffKind::Removed)
+        .count();
 
     rsx! {
         div {
@@ -1360,7 +1875,11 @@ fn tool_hint_icon(hint: &ToolCallHint) -> &'static str {
 
 fn tool_hint_summary(name: &str, hint: &ToolCallHint) -> (String, Option<String>) {
     match hint {
-        ToolCallHint::FileRead { path, start_line, end_line } => {
+        ToolCallHint::FileRead {
+            path,
+            start_line,
+            end_line,
+        } => {
             let range = match (start_line, end_line) {
                 (Some(s), Some(e)) => format!(" (lines {s}\u{2013}{e})"),
                 (Some(s), None) => format!(" (from line {s})"),
@@ -1466,7 +1985,10 @@ struct ToolCallDetailProps {
 fn ToolCallDetail(props: ToolCallDetailProps) -> Element {
     let call = &props.call;
     match &call.hint {
-        ToolCallHint::Shell { command, working_dir } => rsx! {
+        ToolCallHint::Shell {
+            command,
+            working_dir,
+        } => rsx! {
             div { class: "gc-terminal",
                 if let Some(wd) = working_dir {
                     span { class: "gc-muted", "{wd} " }
@@ -1475,7 +1997,11 @@ fn ToolCallDetail(props: ToolCallDetailProps) -> Element {
                 "{command}"
             }
         },
-        ToolCallHint::FileRead { path, start_line, end_line } => {
+        ToolCallHint::FileRead {
+            path,
+            start_line,
+            end_line,
+        } => {
             let range = match (start_line, end_line) {
                 (Some(s), Some(e)) => format!("lines {s}\u{2013}{e}"),
                 (Some(s), None) => format!("from line {s}"),
@@ -1676,8 +2202,16 @@ fn text_data_uri(text: &str) -> String {
             out.push(b as char);
         } else {
             out.push('%');
-            out.push(char::from_digit((b >> 4) as u32, 16).unwrap().to_ascii_uppercase());
-            out.push(char::from_digit((b & 0x0f) as u32, 16).unwrap().to_ascii_uppercase());
+            out.push(
+                char::from_digit((b >> 4) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit((b & 0x0f) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
         }
     }
     out
@@ -1957,8 +2491,6 @@ fn step_marker(status: StepStatus) -> &'static str {
     }
 }
 
-
-
 pub fn sample_transcript() -> ChatTranscript {
     let mut transcript = ChatTranscript::default();
 
@@ -2032,9 +2564,21 @@ pub fn sample_transcript() -> ChatTranscript {
                 path: Some("src/".to_string()),
             },
             result_hint: Some(ToolResultHint::SearchMatches(vec![
-                SearchMatch { path: "src/main.rs".to_string(), line: 42, content: "// TODO: handle edge case for empty input".to_string() },
-                SearchMatch { path: "src/lib.rs".to_string(), line: 108, content: "// TODO: add integration tests".to_string() },
-                SearchMatch { path: "src/utils.rs".to_string(), line: 7, content: "// TODO: optimize this hot path".to_string() },
+                SearchMatch {
+                    path: "src/main.rs".to_string(),
+                    line: 42,
+                    content: "// TODO: handle edge case for empty input".to_string(),
+                },
+                SearchMatch {
+                    path: "src/lib.rs".to_string(),
+                    line: 108,
+                    content: "// TODO: add integration tests".to_string(),
+                },
+                SearchMatch {
+                    path: "src/utils.rs".to_string(),
+                    line: 7,
+                    content: "// TODO: optimize this hot path".to_string(),
+                },
             ])),
         }),
     );
@@ -2289,5 +2833,167 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m.payload, ChatMessagePayload::ToolResult { .. }))
         );
+    }
+
+    #[test]
+    fn message_action_builders_and_kinds() {
+        let copy = MessageAction::copy().with_label("Copy text").with_icon("⧉");
+        assert_eq!(copy.kind(), MessageActionKind::Copy);
+        assert_eq!(copy.id(), "copy");
+        assert_eq!(copy.label(), "Copy text");
+        assert_eq!(copy.icon(), "⧉");
+
+        let delete = MessageAction::delete();
+        assert_eq!(delete.kind(), MessageActionKind::Delete);
+        assert_eq!(delete.id(), "delete");
+        assert_eq!(delete.label(), "Delete");
+        assert_eq!(delete.icon(), "🗑");
+        assert_eq!(delete.style(), ControlStyle::Ghost);
+
+        let custom = MessageAction::custom("retry", "Retry")
+            .with_icon("↻")
+            .with_style(ControlStyle::Primary);
+        assert_eq!(custom.kind(), MessageActionKind::Custom);
+        assert_eq!(custom.id(), "retry");
+        assert_eq!(custom.label(), "Retry");
+        assert_eq!(custom.icon(), "↻");
+        assert_eq!(custom.style(), ControlStyle::Primary);
+
+        // Custom falls back to its label's first character for the icon.
+        let bare = MessageAction::custom("pin", "Pin");
+        assert_eq!(bare.icon(), "P");
+
+        // with_label/with_style are no-ops on the wrong variants, not panics.
+        assert_eq!(copy.style(), ControlStyle::Ghost);
+        assert_eq!(custom.clone().with_label("X").label(), "Retry");
+    }
+
+    #[test]
+    fn message_actions_serde_round_trip_with_defaults() {
+        // A message serialized with actions + id round-trips exactly…
+        let message = ChatMessage {
+            role: ChatRole::User,
+            payload: ChatMessagePayload::Text("hi".to_string()),
+            id: Some("msg-1".to_string()),
+            actions: vec![MessageAction::copy(), MessageAction::delete()],
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        let back: ChatMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, message);
+
+        // …and old payloads without the new fields still deserialize
+        // (backwards compatible).
+        let legacy = r#"{"role":"User","payload":{"Text":"hello"}}"#;
+        let legacy_msg: ChatMessage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy_msg.id, None);
+        assert!(legacy_msg.actions.is_empty());
+    }
+
+    #[test]
+    fn copy_text_extraction_per_payload() {
+        assert_eq!(
+            ChatMessagePayload::Text("plain".to_string()).copy_text(),
+            "plain"
+        );
+        assert_eq!(
+            ChatMessagePayload::Markdown("# Hi\n\n- a".to_string()).copy_text(),
+            "# Hi\n\n- a"
+        );
+        assert_eq!(ChatMessagePayload::Typing.copy_text(), "");
+        assert_eq!(
+            ChatMessagePayload::Error("boom".to_string()).copy_text(),
+            "boom"
+        );
+        assert_eq!(
+            ChatMessagePayload::Status("working…".to_string()).copy_text(),
+            "working…"
+        );
+        assert_eq!(
+            ChatMessagePayload::Progress(ProgressState {
+                label: "Building".to_string(),
+                percent: 42.0
+            })
+            .copy_text(),
+            "Building"
+        );
+
+        let reasoning = ChatMessagePayload::Reasoning(Reasoning {
+            summary: "Thought for 2s".to_string(),
+            steps: vec![
+                ReasoningStep::new("Read the file", StepStatus::Done).with_detail("src/lib.rs"),
+                ReasoningStep::new("Check imports", StepStatus::Active),
+            ],
+            collapsed: false,
+        });
+        assert_eq!(
+            reasoning.copy_text(),
+            "Thought for 2s\nRead the file — src/lib.rs\nCheck imports"
+        );
+
+        let tool_call = ChatMessagePayload::ToolCall(ToolCall {
+            name: "lookup".to_string(),
+            arguments: serde_json::json!({"q": "status", "n": 2}),
+            status: ToolCallStatus::Completed,
+            hint: ToolCallHint::Other,
+            result_hint: None,
+        });
+        assert!(tool_call.copy_text().starts_with("lookup {"));
+        assert!(tool_call.copy_text().contains("\"q\": \"status\""));
+
+        assert_eq!(
+            ChatMessagePayload::ToolResult {
+                name: "lookup".to_string(),
+                content: "ok".to_string(),
+            }
+            .copy_text(),
+            "lookup\nok"
+        );
+
+        let diff = ChatMessagePayload::Diff(FileDiff {
+            path: "Cargo.toml".to_string(),
+            lines: vec![
+                DiffLine::added("edition = \"2024\""),
+                DiffLine::removed("edition = \"2021\""),
+                DiffLine::context("[package]"),
+            ],
+            animate: false,
+        });
+        assert_eq!(
+            diff.copy_text(),
+            "Cargo.toml\n+edition = \"2024\"\n-edition = \"2021\"\n [package]"
+        );
+
+        assert_eq!(
+            ChatMessagePayload::Documents(vec![
+                Document::image("1", "a.png", "data:x"),
+                Document::text("2", "b.txt", "hello"),
+            ])
+            .copy_text(),
+            "a.png\nb.txt"
+        );
+    }
+
+    #[test]
+    fn chat_message_with_actions_and_push_with_actions() {
+        let msg = ChatMessage {
+            role: ChatRole::Assistant,
+            payload: ChatMessagePayload::Text("x".to_string()),
+            id: None,
+            actions: vec![],
+        }
+        .with_id("a1")
+        .with_actions(vec![MessageAction::delete()]);
+        assert_eq!(msg.id.as_deref(), Some("a1"));
+        assert_eq!(msg.actions.len(), 1);
+
+        let mut transcript = ChatTranscript::default();
+        transcript.push_with_actions(
+            ChatRole::Assistant,
+            ChatMessagePayload::Text("x".to_string()),
+            vec![MessageAction::copy()],
+        );
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].actions.len(), 1);
+        assert_eq!(transcript.messages[0].copy_text(), "x");
     }
 }
