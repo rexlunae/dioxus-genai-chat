@@ -1,7 +1,8 @@
 use dioxus::prelude::*;
 use dioxus_genai_chat::{
     ChatControls, ChatMessagePayload, ChatRole, ChatSurface, ChatTranscript, ContextEvent,
-    ContextItem, ControlEvent, ControlValue, DocumentEvent, sample_transcript,
+    ContextItem, ControlEvent, ControlValue, DocumentEvent, MessageAction, MessageActionEvent,
+    sample_transcript,
 };
 
 fn main() {
@@ -33,16 +34,62 @@ fn App() -> Element {
             controls,
             title: "Dioxus GenAI Chat Demo".to_string(),
             input: input(),
+            // A copy button on every message that doesn't declare its own
+            // actions. Hover a bubble to reveal it.
+            default_message_actions: vec![MessageAction::copy()],
             on_input: move |value: String| input.set(value),
             on_send: move |text: String| {
                 // Echo the user's message into the transcript, then clear the box.
-                transcript.write().push(ChatRole::User, ChatMessagePayload::Markdown(text.clone()));
+                let n = next_id();
+                next_id.set(n + 1);
+                let id = format!("m{n}");
+                transcript.write().push(
+                    ChatRole::User,
+                    ChatMessagePayload::Markdown(text.clone()),
+                );
+                // Attach per-message actions: copy + delete (delete only makes
+                // sense on messages the app can actually remove).
+                if let Some(last) = transcript.write().messages.last_mut() {
+                    last.id = Some(id);
+                    last.actions = vec![MessageAction::copy(), MessageAction::delete()];
+                }
                 input.set(String::new());
                 last_action.set(format!("Last action: sent `{text}`"));
             },
             on_clear: move |_| {
                 transcript.set(ChatTranscript::default());
                 last_action.set("Last action: cleared the transcript".to_string());
+            },
+            // Delete and custom actions land here; the app owns the data. The
+            // built-in copy action is also emitted (after its clipboard write)
+            // so hosts can react to it too.
+            on_message_action: move |event: MessageActionEvent| {
+                let kind = event.action.kind();
+                let label = event.action.label().to_string();
+                match kind {
+                    dioxus_genai_chat::MessageActionKind::Copy => {
+                        last_action.set(format!(
+                            "Last action: copied message {} (`{label}`)",
+                            event
+                                .message_id
+                                .clone()
+                                .unwrap_or_else(|| format!("#{}", event.index))
+                        ));
+                    }
+                    dioxus_genai_chat::MessageActionKind::Delete => {
+                        // Remove by stable id when present, otherwise by index.
+                        let mut t = transcript.write();
+                        if let Some(id) = &event.message_id {
+                            t.messages.retain(|m| m.id.as_ref() != Some(id));
+                        } else if event.index < t.messages.len() {
+                            t.messages.remove(event.index);
+                        }
+                        last_action.set(format!("Last action: deleted message `{label}`"));
+                    }
+                    dioxus_genai_chat::MessageActionKind::Custom => {
+                        last_action.set(format!("Last action: custom action `{label}`"));
+                    }
+                }
             },
             attachments: attachments(),
             on_action: move |event: ControlEvent| {

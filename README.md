@@ -4,6 +4,8 @@
 
 - a reusable library crate that provides a configurable Dioxus + Bulma chat surface
 - transcript/message models that support text, markdown, progress, tool calls, and tool results
+- per-message action buttons — copy, delete, or custom — revealed on hover in a
+  modern ghost-icon style (see [Message actions](#message-actions))
 - conversion helpers that turn transcript data into `genai::chat::ChatRequest`
 - a small demo binary to exercise the transcript/configuration pipeline
 
@@ -11,6 +13,50 @@
 
 - `dioxus-genai-chat/`: library crate
 - `demo/`: demo binary crate
+
+## Message actions
+
+Every message bubble can carry a row of small action buttons (copy, delete,
+custom), revealed on hover / keyboard focus and always visible on touch
+screens:
+
+- **Copy** is built in: it copies the message's plain-text form
+  (`ChatMessagePayload::copy_text` — raw markdown for markdown messages,
+  summary + steps for reasoning, name + args for tool calls, …) to the
+  clipboard and flashes a ✓ confirmation on the button. The
+  `on_message_action` event is still emitted so hosts can react.
+- **Delete** and **Custom** actions are surfaced through `ChatSurface`'s
+  `on_message_action` handler; the host owns the data and removes/updates the
+  message in response (the surface is controlled).
+
+Attach actions per message with `ChatMessage::with_actions` /
+`ChatTranscript::push_with_actions`, or set `default_message_actions` on the
+surface to show the same actions on every message that doesn't declare its
+own:
+
+```rust
+ChatSurface {
+    transcript: transcript(),
+    default_message_actions: vec![MessageAction::copy()], // copy on everything
+    on_message_action: |event: MessageActionEvent| {
+        match event.action.kind() {
+            MessageActionKind::Copy => { /* clipboard handled by the library */ }
+            MessageActionKind::Delete => {
+                if let Some(id) = &event.message_id {
+                    transcript.write().messages.retain(|m| m.id.as_ref() != Some(id));
+                }
+            }
+            MessageActionKind::Custom => { /* your action */ }
+        }
+    },
+    // …
+}
+```
+
+Custom actions carry a stable `id`, an optional icon, and a
+`ControlStyle::Primary`/`Danger` emphasis for the hover state.
+`MessageActionEvent` includes the message's `id` (when set via
+`ChatMessage::with_id`) and its transcript index.
 
 ## Run tests
 
